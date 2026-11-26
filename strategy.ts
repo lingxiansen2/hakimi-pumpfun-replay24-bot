@@ -8,6 +8,11 @@ export interface StrategyConfig {
   maxLookbackSlots: number;
   minTop3Drop: number;
   maxTop3Share: number;
+  orgMinHolders: number;
+  orgMaxEarlyLeftShare: number;
+  orgMaxTop3Share: number;
+  orgMinTop3Drop: number;
+  orgStakeMult: number;
   minRealSol: number;
   maxRealSol: number;
   minHolders: number;
@@ -19,6 +24,9 @@ export interface StrategyConfig {
   stakeEquityFrac: number;
   maxExposureFrac: number;
   ddThrottleFactor: number;
+  rqRampStartSol: number;
+  rqRampFullSol: number;
+  rqRampMinMult: number;
   maxScaleSlots: number;
   maxScaleBuys: number;
   scaleGainMin: number;
@@ -31,6 +39,8 @@ export interface StrategyConfig {
   trailArmFrac: number;
   trailDropFrac: number;
   maxHoldSlots: number;
+  staleAgeSlots: number;
+  staleMaxPeakGain: number;
   rotateAgeSlots: number;
   cooldownSlots: number;
   maxEntriesPerMint: number;
@@ -44,21 +54,29 @@ export const CONFIG: StrategyConfig = {
   maxLookbackSlots: 280,
   minTop3Drop: 0.06,
   maxTop3Share: 0.42,
-  minRealSol: 8,
+  orgMinHolders: 85,
+  orgMaxEarlyLeftShare: 0.58,
+  orgMaxTop3Share: 0.22,
+  orgMinTop3Drop: 0.08,
+  orgStakeMult: 0.50,
+  minRealSol: 12,
   maxRealSol: 62,
-  minHolders: 18,
+  minHolders: 35,
   maxDrawdownFromPeak: 0.45,
   minNetFlowSol: -0.5,
   minBuyFlowSol: 0.8,
   minRecentBuyers: 3,
   flowWindowSlots: 20,
-  stakeEquityFrac: 0.43,
-  maxExposureFrac: 0.95,
-  ddThrottleFactor: 1.4,
-  maxScaleSlots: 42,
-  maxScaleBuys: 26,
-  scaleGainMin: -0.06,
-  scaleGainMax: 0.40,
+  stakeEquityFrac: 0.48,
+  maxExposureFrac: 0.96,
+  ddThrottleFactor: 1.3,
+  rqRampStartSol: 34,
+  rqRampFullSol: 66,
+  rqRampMinMult: 0.40,
+  maxScaleSlots: 60,
+  maxScaleBuys: 45,
+  scaleGainMin: -0.08,
+  scaleGainMax: 0.45,
   minOrderSol: 0.015,
   buySlippageBps: 1500,
   stopLossFrac: 0.20,
@@ -67,9 +85,11 @@ export const CONFIG: StrategyConfig = {
   trailArmFrac: 0.20,
   trailDropFrac: 0.17,
   maxHoldSlots: 380,
+  staleAgeSlots: 80,
+  staleMaxPeakGain: 0.04,
   rotateAgeSlots: 135,
   cooldownSlots: 30,
-  maxEntriesPerMint: 7,
+  maxEntriesPerMint: 3,
 };
 
 const LAMPORTS = 1_000_000_000;
@@ -109,11 +129,13 @@ interface MintMicro {
 interface ActivePos {
   openedSlot: number;
   peakValueSol: number;
+  peakGain: number;
   committedSol: number;
   buysCount: number;
   tookTp1: boolean;
   exiting: boolean;
   lastAddSlot: number;
+  stakeMult: number;
 }
 
 /** Estimate post-curve-fee and post-tx-fee SOL proceeds for selling `tokens` at `mark`. */
@@ -258,17 +280,17 @@ export function createStrategy(cfg: StrategyConfig = CONFIG): Bot {
       if (equitySol > peakEquitySol) peakEquitySol = equitySol;
       const currentDd = peakEquitySol > 0 ? (peakEquitySol - equitySol) / peakEquitySol : 0;
 
-      // Rank fresh overhang-cleared candidates with active buyer absorption.
-      const candidates: { mint: Pubkey; score: number }[] = [];
+      // Rank overhang-cleared and broadly dispersed organic runners with active absorption flow.
+      const candidates: { mint: Pubkey; score: number; rqSol: number; isOrgOnly: boolean }[] = [];
       for (const mint of touched) {
         const m = micros.get(mint)!;
         const curve = state.curves.get(mint);
         if (curve === undefined || curve.complete || m.complete) continue;
         const rqSol = Number(curve.real_quote_reserves) / LAMPORTS;
         if (rqSol < cfg.minRealSol || rqSol > cfg.maxRealSol) continue;
-        if (m.holders.size < cfg.minHolders || m.creatorShare > cfg.maxCreatorShare || m.earlyLeftShare > cfg.maxEarlyLeftShare) continue;
-        if (m.top3Share > cfg.maxTop3Share || m.top3Drop < cfg.minTop3Drop) continue;
+        if (m.creatorShare > cfg.maxCreatorShare) continue;
         if (m.peakPrice > 0 && 1 - m.curPrice / m.peakPrice > cfg.maxDrawdownFromPeak) continue;
+
         let buyFlow = 0;
         let netFlow = 0;
         const buyers = new Set<Pubkey>();
@@ -282,8 +304,21 @@ export function createStrategy(cfg: StrategyConfig = CONFIG): Bot {
           }
         }
         if (buyFlow < cfg.minBuyFlowSol || netFlow < cfg.minNetFlowSol || buyers.size < cfg.minRecentBuyers) continue;
+
+        const baseOk =
+          m.holders.size >= cfg.minHolders &&
+          m.earlyLeftShare <= cfg.maxEarlyLeftShare &&
+          m.top3Share <= cfg.maxTop3Share &&
+          m.top3Drop >= cfg.minTop3Drop;
+        const orgOk =
+          m.holders.size >= cfg.orgMinHolders &&
+          m.earlyLeftShare <= cfg.orgMaxEarlyLeftShare &&
+          m.top3Share <= cfg.orgMaxTop3Share &&
+          m.top3Drop >= cfg.orgMinTop3Drop;
+        if (!baseOk && !orgOk) continue;
+
         const score = m.top3Drop * 2 + netFlow * 0.1 + buyers.size * 0.05 + rqSol * 0.01;
-        candidates.push({ mint, score });
+        candidates.push({ mint, score, rqSol, isOrgOnly: !baseOk });
       }
       candidates.sort((a, b) => b.score - a.score);
 
@@ -306,7 +341,7 @@ export function createStrategy(cfg: StrategyConfig = CONFIG): Bot {
         if (curve === undefined || curve.complete) continue;
         let ap = active.get(mint);
         if (ap === undefined) {
-          ap = { openedSlot: now, peakValueSol: 0, committedSol: Number(pos.cost_lamports) / LAMPORTS, buysCount: 1, tookTp1: false, exiting: false, lastAddSlot: now };
+          ap = { openedSlot: now, peakValueSol: 0, peakGain: 0, committedSol: Number(pos.cost_lamports) / LAMPORTS, buysCount: 1, tookTp1: false, exiting: false, lastAddSlot: now, stakeMult: 1 };
           active.set(mint, ap);
         }
         if (ap.exiting || pendingSells.has(mint)) continue;
@@ -315,6 +350,7 @@ export function createStrategy(cfg: StrategyConfig = CONFIG): Bot {
         const costSol = Number(pos.cost_lamports) / LAMPORTS;
         if (valueSol > ap.peakValueSol) ap.peakValueSol = valueSol;
         const gain = costSol > 0 ? valueSol / costSol - 1 : 0;
+        if (gain > ap.peakGain) ap.peakGain = gain;
 
         if (!ap.tookTp1 && gain >= cfg.tp1Frac) {
           const part = (pos.token_amount * BigInt(Math.round(cfg.tp1SellFrac * 10_000))) / BPS;
@@ -330,24 +366,27 @@ export function createStrategy(cfg: StrategyConfig = CONFIG): Bot {
         const trailHit = ap.peakValueSol >= costSol * (1 + cfg.trailArmFrac) && valueSol <= ap.peakValueSol * (1 - cfg.trailDropFrac);
         const stopHit = gain <= -cfg.stopLossFrac;
         const timeHit = now - ap.openedSlot >= cfg.maxHoldSlots;
+        const staleHit = now - ap.openedSlot >= cfg.staleAgeSlots && ap.peakGain < cfg.staleMaxPeakGain && gain <= 0;
         const rotateHit = slotsLeft <= 0 && hasWaiting && now - ap.openedSlot >= cfg.rotateAgeSlots && gain < 0.05;
-        if (stopHit || trailHit || timeHit || rotateHit) {
+        if (stopHit || trailHit || timeHit || staleHit || rotateHit) {
           orders.push({ side: 'sell', mint, token_amount: pos.token_amount, max_slippage_bps: 10_000 });
           ap.exiting = true;
           if (rotateHit) hasWaiting = false;
         }
       }
 
-      // 2. Scale into active positions within the 1%-of-real-reserve cap and risk throttle.
+      // 2. Pipeline scale-in buys up to 1%-of-real-reserve per batch with reserve-upside & drawdown throttles.
       let freeCashSol = Number(state.freeCashLamports()) / LAMPORTS;
       const throttle = currentDd > 0.07 ? Math.max(0.40, 1 - cfg.ddThrottleFactor * currentDd) : 1;
-      const targetStakeSol = Math.max(0.2, equitySol * cfg.stakeEquityFrac * throttle);
+      const baseTargetStakeSol = Math.max(0.2, equitySol * cfg.stakeEquityFrac * throttle);
       const maxExposureSol = equitySol * cfg.maxExposureFrac * throttle;
 
       for (const [mint, ap] of active) {
         if (orders.length >= cap) break;
-        if (pendingByMint.has(mint) || ap.exiting || ap.tookTp1 || ap.committedSol >= targetStakeSol - cfg.minOrderSol || now <= ap.lastAddSlot) continue;
+        if (pendingSells.has(mint) || ap.exiting || ap.tookTp1 || now <= ap.lastAddSlot) continue;
         if (now - ap.openedSlot > cfg.maxScaleSlots || ap.buysCount >= cfg.maxScaleBuys) continue;
+        const targetStakeSol = baseTargetStakeSol * ap.stakeMult;
+        if (ap.committedSol >= targetStakeSol - cfg.minOrderSol) continue;
         const m = micros.get(mint);
         const curve = state.curves.get(mint);
         const pos = state.positions.get(mint);
@@ -360,7 +399,7 @@ export function createStrategy(cfg: StrategyConfig = CONFIG): Bot {
           if (gain < cfg.scaleGainMin || gain > cfg.scaleGainMax) continue;
         }
         const rqSol = Number(curve.real_quote_reserves) / LAMPORTS;
-        if (rqSol < cfg.minRealSol || rqSol > cfg.maxRealSol + 10) continue;
+        if (rqSol < cfg.minRealSol || rqSol > cfg.maxRealSol + 15) continue;
         const capSol = Number((state.maxBuyLamports(mint) * 95n) / 100n) / LAMPORTS;
         const orderSol = Math.min(targetStakeSol - ap.committedSol, capSol, maxExposureSol - exposureSol, freeCashSol - txFeeSol * 2);
         if (orderSol < cfg.minOrderSol) continue;
@@ -377,10 +416,16 @@ export function createStrategy(cfg: StrategyConfig = CONFIG): Bot {
       // 3. Open new positions on top-ranked candidates.
       for (const cand of candidates) {
         if (orders.length >= cap) break;
-        const { mint } = cand;
+        const { mint, rqSol, isOrgOnly } = cand;
         if (pendingByMint.has(mint) || active.has(mint) || state.positions.has(mint)) continue;
         const m = micros.get(mint)!;
         if (slotsLeft <= 0 || m.entries >= cfg.maxEntriesPerMint || now - m.lastExitSlot < cfg.cooldownSlots) continue;
+        let stakeMult = isOrgOnly ? cfg.orgStakeMult : 1.0;
+        if (rqSol > cfg.rqRampStartSol) {
+          const t = Math.min(1, (rqSol - cfg.rqRampStartSol) / (cfg.rqRampFullSol - cfg.rqRampStartSol));
+          stakeMult *= 1 - t * (1 - cfg.rqRampMinMult);
+        }
+        const targetStakeSol = baseTargetStakeSol * stakeMult;
         const capSol = Number((state.maxBuyLamports(mint) * 95n) / 100n) / LAMPORTS;
         const orderSol = Math.min(targetStakeSol, capSol, maxExposureSol - exposureSol, freeCashSol - txFeeSol * 2);
         if (orderSol < cfg.minOrderSol) continue;
@@ -389,7 +434,7 @@ export function createStrategy(cfg: StrategyConfig = CONFIG): Bot {
         freeCashSol -= orderSol + txFeeSol;
         exposureSol += orderSol;
         pendingByMint.add(mint);
-        active.set(mint, { openedSlot: now, peakValueSol: 0, committedSol: orderSol, buysCount: 1, tookTp1: false, exiting: false, lastAddSlot: now });
+        active.set(mint, { openedSlot: now, peakValueSol: 0, peakGain: 0, committedSol: orderSol, buysCount: 1, tookTp1: false, exiting: false, lastAddSlot: now, stakeMult });
         m.entries++;
         slotsLeft--;
       }

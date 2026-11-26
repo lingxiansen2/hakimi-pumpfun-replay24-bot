@@ -10,9 +10,9 @@
 
 The bot consumes `hello`, `batch`, and `done` messages over `agent-fun/replay/v2`, maintaining causal per-mint microstructure state at every `slot` and emitting sized `orders` within the 1%-of-real-reserve per-batch cap and 5-position concurrency limit:
 
-1. **Per-Wallet Supply Absorption & Overhang Tracking**: Tracks token inventory and cost basis per wallet across `CreateEvent` and `TradeEvent` records, separating creator holdings, early-buyer concentrated overhang, and realized distribution into a broader buyer base.
-2. **Multi-Wave Pullback & Breakout Confirmation**: Targets mature, actively traded bonding curves where concentrated overhang has been absorbed, recent net SOL flow turns positive across distinct buyers, and price confirms structural recovery or breakout.
-3. **Adaptive Equity Compounding & Risk Controls**: Scales position budgets from realized account equity while capping concurrent exposure, layering partial profit-taking, dynamic trailing stops, stagnant-hold rotation, and full-slippage protective exits under `latency_slots: 2`.
+1. **Per-Wallet Supply Absorption & Dispersion Screening**: Tracks token inventory and cost basis per wallet across `CreateEvent` and `TradeEvent` records, targeting both overhang-cleared reversals (`minHolders >= 35`) and broadly dispersed organic runners (`orgMinHolders >= 85`, low top-3 concentration) with active net buyer flow.
+2. **Reserve-Upside Sizing & Pipelined Scaling**: Scales initial and staged buy `orders` (up to the 1%-of-real-reserve per-batch cap) dynamically from realized account equity while throttling late-curve exposure (`rqRampStartSol`–`rqRampFullSol`) and portfolio drawdown.
+3. **Multi-Stage Exit & Stagnant-Hold Rotation**: Combines partial take-profit (`tp1Frac`), trailing profit protection, hard stop-loss, early stagnant-position cutoff (`staleAgeSlots`), and slot rotation under `latency_slots: 2`.
 
 ## Running Locally
 
