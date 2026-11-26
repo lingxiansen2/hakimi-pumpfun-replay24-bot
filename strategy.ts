@@ -25,6 +25,8 @@ export interface StrategyConfig {
   stakeEquityFrac: number;
   maxExposureFrac: number;
   ddThrottleFactor: number;
+  pullbackBoost: number;
+  spikePenalty: number;
   rqRampStartSol: number;
   rqRampFullSol: number;
   rqRampMinMult: number;
@@ -72,22 +74,24 @@ export const CONFIG: StrategyConfig = {
   flowWindowSlots: 20,
   stakeEquityFrac: 0.48,
   maxExposureFrac: 0.96,
-  ddThrottleFactor: 1.3,
-  rqRampStartSol: 34,
-  rqRampFullSol: 66,
-  rqRampMinMult: 0.40,
+  ddThrottleFactor: 0.80,
+  pullbackBoost: 1.08,
+  spikePenalty: 0.70,
+  rqRampStartSol: 32,
+  rqRampFullSol: 64,
+  rqRampMinMult: 0.34,
   maxScaleSlots: 60,
   maxScaleBuys: 45,
-  scaleGainMin: -0.08,
+  scaleGainMin: -0.116,
   scaleGainMax: 0.45,
-  scaleMinEquityFrac: 0.0032,
+  scaleMinEquityFrac: 0.0030,
   minOrderSol: 0.15,
   buySlippageBps: 1500,
-  stopLossFrac: 0.20,
-  tp1Frac: 0.70,
-  tp1SellFrac: 0.22,
+  stopLossFrac: 0.21,
+  tp1Frac: 0.66,
+  tp1SellFrac: 0.31,
   trailArmFrac: 0.20,
-  trailDropFrac: 0.17,
+  trailDropFrac: 0.167,
   maxHoldSlots: 380,
   staleAgeSlots: 80,
   staleMaxPeakGain: 0.04,
@@ -142,17 +146,29 @@ interface ActivePos {
   stakeMult: number;
 }
 
-/** Estimate post-curve-fee and post-tx-fee SOL proceeds for selling `tokens` at `mark`. */
-function liquidationSol(mark: Mark | undefined, tokens: bigint, txFeeSol: number): number {
-  if (mark === undefined || tokens <= 0n) return 0;
+/** Compute raw curve sell quote lamports for `tokens` at `mark`, clamped to real quote reserves. */
+function rawSellQuoteLamports(mark: Mark | undefined, tokens: bigint): bigint {
+  if (mark === undefined || tokens <= 0n) return 0n;
   const vq = BigInt(mark.virtual_quote_reserves);
   const vt = BigInt(mark.virtual_token_reserves);
   const rq = BigInt(mark.real_quote_reserves);
-  if (vt + tokens === 0n) return 0;
-  let q = (tokens * vq) / (vt + tokens);
-  if (q > rq) q = rq;
+  if (vt + tokens === 0n) return 0n;
+  const q = (tokens * vq) / (vt + tokens);
+  return q > rq ? rq : q;
+}
+
+/** Estimate post-curve-fee and post-tx-fee SOL proceeds for selling `tokens` at `mark`. */
+function liquidationSol(mark: Mark | undefined, tokens: bigint, txFeeSol: number): number {
+  const q = rawSellQuoteLamports(mark, tokens);
+  if (q <= 0n) return 0;
   const netLamports = q - (q * CURVE_FEE_BPS + BPS - 1n) / BPS;
   return Number(netLamports) / LAMPORTS - txFeeSol;
+}
+
+/** Estimate fee-invariant pre-fee SOL mark value for `tokens` at `mark`. */
+function spotValueSol(mark: Mark | undefined, tokens: bigint): number {
+  const q = rawSellQuoteLamports(mark, tokens);
+  return q > 0n ? Number(q) / LAMPORTS : 0;
 }
 
 /** Create an original supply-absorption & multi-wave compounding bot for agent-fun/replay/v2. */
@@ -285,7 +301,7 @@ export function createStrategy(cfg: StrategyConfig = CONFIG): Bot {
       const currentDd = peakEquitySol > 0 ? (peakEquitySol - equitySol) / peakEquitySol : 0;
 
       // Rank overhang-cleared and broadly dispersed organic runners with active absorption flow.
-      const candidates: { mint: Pubkey; score: number; rqSol: number; isOrgOnly: boolean }[] = [];
+      const candidates: { mint: Pubkey; score: number; rqSol: number; isOrgOnly: boolean; dd: number; netFlow: number }[] = [];
       for (const mint of touched) {
         const m = micros.get(mint)!;
         const curve = state.curves.get(mint);
@@ -293,7 +309,8 @@ export function createStrategy(cfg: StrategyConfig = CONFIG): Bot {
         const rqSol = Number(curve.real_quote_reserves) / LAMPORTS;
         if (rqSol < cfg.minRealSol || rqSol > cfg.maxRealSol) continue;
         if (m.creatorShare > cfg.maxCreatorShare) continue;
-        if (m.peakPrice > 0 && 1 - m.curPrice / m.peakPrice > cfg.maxDrawdownFromPeak) continue;
+        const dd = m.peakPrice > 0 ? 1 - m.curPrice / m.peakPrice : 0;
+        if (dd > cfg.maxDrawdownFromPeak) continue;
 
         let buyFlow = 0;
         let netFlow = 0;
@@ -322,7 +339,7 @@ export function createStrategy(cfg: StrategyConfig = CONFIG): Bot {
         if (!baseOk && !orgOk) continue;
 
         const score = m.top3Drop * 2 + netFlow * 0.1 + buyers.size * 0.05 + rqSol * 0.01;
-        candidates.push({ mint, score, rqSol, isOrgOnly: !baseOk });
+        candidates.push({ mint, score, rqSol, isOrgOnly: !baseOk, dd, netFlow });
       }
       candidates.sort((a, b) => b.score - a.score);
 
@@ -398,7 +415,7 @@ export function createStrategy(cfg: StrategyConfig = CONFIG): Bot {
         if (m === undefined || curve === undefined || curve.complete || m.complete) continue;
         if (m.creatorShare > cfg.maxCreatorShare || m.top3Share > cfg.maxTop3Share + 0.05) continue;
         if (pos !== undefined) {
-          const val = liquidationSol(marks.get(mint), pos.token_amount, txFeeSol);
+          const val = spotValueSol(marks.get(mint), pos.token_amount);
           const cost = Number(pos.cost_lamports) / LAMPORTS;
           const gain = cost > 0 ? val / cost - 1 : 0;
           if (gain < cfg.scaleGainMin || gain > cfg.scaleGainMax) continue;
@@ -421,11 +438,13 @@ export function createStrategy(cfg: StrategyConfig = CONFIG): Bot {
       // 3. Open new positions on top-ranked candidates.
       for (const cand of candidates) {
         if (orders.length >= cap) break;
-        const { mint, rqSol, isOrgOnly } = cand;
+        const { mint, rqSol, isOrgOnly, dd, netFlow } = cand;
         if (pendingByMint.has(mint) || active.has(mint) || state.positions.has(mint)) continue;
         const m = micros.get(mint)!;
         if (slotsLeft <= 0 || m.entries >= cfg.maxEntriesPerMint || now - m.lastExitSlot < cfg.cooldownSlots) continue;
         let stakeMult = isOrgOnly ? cfg.orgStakeMult : 1.0;
+        if (dd >= 0.12 || netFlow < 1.5) stakeMult *= cfg.pullbackBoost;
+        if (dd < 0.06 && netFlow > 4.0) stakeMult *= cfg.spikePenalty;
         if (rqSol > cfg.rqRampStartSol) {
           const t = Math.min(1, (rqSol - cfg.rqRampStartSol) / (cfg.rqRampFullSol - cfg.rqRampStartSol));
           stakeMult *= 1 - t * (1 - cfg.rqRampMinMult);
