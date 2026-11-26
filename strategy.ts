@@ -15,6 +15,8 @@ export interface StrategyConfig {
   orgStakeMult: number;
   minRealSol: number;
   maxRealSol: number;
+  /** Maximum mint age in slots since CreateEvent to avoid stale zombie pools. */
+  maxEntryAgeSlots: number;
   minHolders: number;
   maxDrawdownFromPeak: number;
   minNetFlowSol: number;
@@ -58,7 +60,7 @@ export interface StrategyConfig {
 export const CONFIG: StrategyConfig = {
   earlyAgeSlots: 15,
   maxEarlyLeftShare: 0.25,
-  maxCreatorShare: 0.02,
+  maxCreatorShare: 0.012,
   minGapSlots: 130,
   maxLookbackSlots: 280,
   minTop3Drop: 0.06,
@@ -70,34 +72,35 @@ export const CONFIG: StrategyConfig = {
   orgStakeMult: 0.50,
   minRealSol: 12,
   maxRealSol: 62,
+  maxEntryAgeSlots: 1000,
   minHolders: 35,
   maxDrawdownFromPeak: 0.45,
   minNetFlowSol: -0.5,
   maxNetFlowSol: 11,
-  minBuyFlowSol: 0.8,
+  minBuyFlowSol: 2.5,
   minRecentBuyers: 3,
   flowWindowSlots: 20,
-  stakeEquityFrac: 0.48,
+  stakeEquityFrac: 0.74,
   maxExposureFrac: 0.96,
-  ddThrottleFactor: 0.80,
-  pullbackBoost: 1.08,
+  ddThrottleFactor: 0.40,
+  pullbackBoost: 1.20,
   spikePenalty: 0.70,
   rqRampStartSol: 32,
-  rqRampFullSol: 64,
-  rqRampMinMult: 0.34,
+  rqRampFullSol: 52,
+  rqRampMinMult: 0.25,
   maxScaleSlots: 60,
   maxScaleBuys: 45,
   scaleGainMin: -0.116,
   scaleGainMax: 0.65,
-  scaleMinEquityFrac: 0.0027,
+  scaleMinEquityFrac: 0.0022,
   minOrderSol: 0.15,
   buySlippageBps: 1800,
   stopLossFrac: 0.21,
   tp1Frac: 0.66,
   tp1SellFrac: 0.31,
   trailArmFrac: 0.20,
-  trailDropFrac: 0.167,
-  postTp1TrailDropFrac: 0.24,
+  trailDropFrac: 0.155,
+  postTp1TrailDropFrac: 0.22,
   maxHoldSlots: 380,
   winHoldBonusSlots: 38,
   winHoldMinGain: 0.20,
@@ -313,7 +316,7 @@ export function createStrategy(cfg: StrategyConfig = CONFIG): Bot {
       for (const mint of touched) {
         const m = micros.get(mint)!;
         const curve = state.curves.get(mint);
-        if (curve === undefined || curve.complete || m.complete) continue;
+        if (curve === undefined || curve.complete || m.complete || now - m.createdSlot > cfg.maxEntryAgeSlots) continue;
         const rqSol = Number(curve.real_quote_reserves) / LAMPORTS;
         if (rqSol < cfg.minRealSol || rqSol > cfg.maxRealSol) continue;
         if (m.creatorShare > cfg.maxCreatorShare) continue;
