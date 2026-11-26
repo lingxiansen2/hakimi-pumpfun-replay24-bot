@@ -42,7 +42,12 @@ export interface StrategyConfig {
   tp1SellFrac: number;
   trailArmFrac: number;
   trailDropFrac: number;
+  /** Wider trailing stop drop fraction applied only after TP1 locks in partial profit. */
+  postTp1TrailDropFrac: number;
   maxHoldSlots: number;
+  /** Extra hold slots granted to active winners (`gain >= winHoldMinGain`) to avoid clipping running waves. */
+  winHoldBonusSlots: number;
+  winHoldMinGain: number;
   staleAgeSlots: number;
   staleMaxPeakGain: number;
   rotateAgeSlots: number;
@@ -83,16 +88,19 @@ export const CONFIG: StrategyConfig = {
   maxScaleSlots: 60,
   maxScaleBuys: 45,
   scaleGainMin: -0.116,
-  scaleGainMax: 0.45,
-  scaleMinEquityFrac: 0.0030,
+  scaleGainMax: 0.65,
+  scaleMinEquityFrac: 0.0027,
   minOrderSol: 0.15,
-  buySlippageBps: 1500,
+  buySlippageBps: 1800,
   stopLossFrac: 0.21,
   tp1Frac: 0.66,
   tp1SellFrac: 0.31,
   trailArmFrac: 0.20,
   trailDropFrac: 0.167,
+  postTp1TrailDropFrac: 0.24,
   maxHoldSlots: 380,
+  winHoldBonusSlots: 38,
+  winHoldMinGain: 0.20,
   staleAgeSlots: 80,
   staleMaxPeakGain: 0.04,
   rotateAgeSlots: 135,
@@ -384,9 +392,11 @@ export function createStrategy(cfg: StrategyConfig = CONFIG): Bot {
           }
         }
 
-        const trailHit = ap.peakValueSol >= costSol * (1 + cfg.trailArmFrac) && valueSol <= ap.peakValueSol * (1 - cfg.trailDropFrac);
+        const activeTrailDrop = ap.tookTp1 ? cfg.postTp1TrailDropFrac : cfg.trailDropFrac;
+        const activeMaxHold = gain >= cfg.winHoldMinGain ? cfg.maxHoldSlots + cfg.winHoldBonusSlots : cfg.maxHoldSlots;
+        const trailHit = ap.peakValueSol >= costSol * (1 + cfg.trailArmFrac) && valueSol <= ap.peakValueSol * (1 - activeTrailDrop);
         const stopHit = gain <= -cfg.stopLossFrac;
-        const timeHit = now - ap.openedSlot >= cfg.maxHoldSlots;
+        const timeHit = now - ap.openedSlot >= activeMaxHold;
         const staleHit = now - ap.openedSlot >= cfg.staleAgeSlots && ap.peakGain < cfg.staleMaxPeakGain && gain <= 0;
         const rotateHit = slotsLeft <= 0 && hasWaiting && now - ap.openedSlot >= cfg.rotateAgeSlots && gain < 0.05;
         if (stopHit || trailHit || timeHit || staleHit || rotateHit) {
