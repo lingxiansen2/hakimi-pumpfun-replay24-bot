@@ -18,6 +18,7 @@ export interface StrategyConfig {
   minHolders: number;
   maxDrawdownFromPeak: number;
   minNetFlowSol: number;
+  maxNetFlowSol: number;
   minBuyFlowSol: number;
   minRecentBuyers: number;
   flowWindowSlots: number;
@@ -31,6 +32,7 @@ export interface StrategyConfig {
   maxScaleBuys: number;
   scaleGainMin: number;
   scaleGainMax: number;
+  scaleMinEquityFrac: number;
   minOrderSol: number;
   buySlippageBps: number;
   stopLossFrac: number;
@@ -64,6 +66,7 @@ export const CONFIG: StrategyConfig = {
   minHolders: 35,
   maxDrawdownFromPeak: 0.45,
   minNetFlowSol: -0.5,
+  maxNetFlowSol: 11,
   minBuyFlowSol: 0.8,
   minRecentBuyers: 3,
   flowWindowSlots: 20,
@@ -77,7 +80,8 @@ export const CONFIG: StrategyConfig = {
   maxScaleBuys: 45,
   scaleGainMin: -0.08,
   scaleGainMax: 0.45,
-  minOrderSol: 0.015,
+  scaleMinEquityFrac: 0.0032,
+  minOrderSol: 0.15,
   buySlippageBps: 1500,
   stopLossFrac: 0.20,
   tp1Frac: 0.70,
@@ -303,7 +307,7 @@ export function createStrategy(cfg: StrategyConfig = CONFIG): Bot {
             }
           }
         }
-        if (buyFlow < cfg.minBuyFlowSol || netFlow < cfg.minNetFlowSol || buyers.size < cfg.minRecentBuyers) continue;
+        if (buyFlow < cfg.minBuyFlowSol || netFlow < cfg.minNetFlowSol || netFlow > cfg.maxNetFlowSol || buyers.size < cfg.minRecentBuyers) continue;
 
         const baseOk =
           m.holders.size >= cfg.minHolders &&
@@ -380,6 +384,7 @@ export function createStrategy(cfg: StrategyConfig = CONFIG): Bot {
       const throttle = currentDd > 0.07 ? Math.max(0.40, 1 - cfg.ddThrottleFactor * currentDd) : 1;
       const baseTargetStakeSol = Math.max(0.2, equitySol * cfg.stakeEquityFrac * throttle);
       const maxExposureSol = equitySol * cfg.maxExposureFrac * throttle;
+      const minScaleOrder = Math.max(cfg.minOrderSol, equitySol * cfg.scaleMinEquityFrac);
 
       for (const [mint, ap] of active) {
         if (orders.length >= cap) break;
@@ -402,7 +407,7 @@ export function createStrategy(cfg: StrategyConfig = CONFIG): Bot {
         if (rqSol < cfg.minRealSol || rqSol > cfg.maxRealSol + 15) continue;
         const capSol = Number((state.maxBuyLamports(mint) * 95n) / 100n) / LAMPORTS;
         const orderSol = Math.min(targetStakeSol - ap.committedSol, capSol, maxExposureSol - exposureSol, freeCashSol - txFeeSol * 2);
-        if (orderSol < cfg.minOrderSol) continue;
+        if (orderSol < minScaleOrder) continue;
 
         orders.push({ side: 'buy', mint, quote_lamports: BigInt(Math.floor(orderSol * LAMPORTS)), max_slippage_bps: cfg.buySlippageBps });
         freeCashSol -= orderSol + txFeeSol;
